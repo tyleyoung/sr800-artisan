@@ -256,6 +256,17 @@ CONTROLLERS: Dict[str, Controller] = {
 }
 
 
+def _turning_point(prior: Prior) -> Tuple[float, float]:
+    """Return (sigma_tp, bt_tp) = min BT in first 20% of the logged profile.
+
+    Artisan logs show charge ~300°F then a crash to ~170°F when cool beans hit
+    the probe. That discontinuity is not RoR plant dynamics — sims start at TP.
+    """
+    mask = prior.progress <= 0.20
+    idx = int(np.argmin(np.where(mask, prior.bt, np.inf)))
+    return float(prior.progress[idx]), float(prior.bt[idx])
+
+
 def simulate(
     controller: str = "airpath",
     duration_s: Optional[float] = None,
@@ -264,17 +275,39 @@ def simulate(
     fan_bump_at_s: Optional[float] = None,
     fan_bump_delta: float = 5.0,
     fan_bump_hold_s: float = 30.0,
+    start_at_tp: bool = True,
     params: Optional[dict] = None,
 ) -> SimResult:
+    """Simulate a roast.
+
+    By default starts at the turning point (post-charge), not at charge BT.
+    Pass start_at_tp=False only for experiments; charge_bt is ignored when
+    starting at TP (TP temperature from the prior is used).
+    """
     params = params or load_params()
     prior = Prior.from_params(params)
     cfg = PlantConfig.from_params(params)
     cfg.dt_s = dt_s
-    duration_s = float(duration_s or prior.duration_s)
-    charge_bt = float(charge_bt or prior.charge_bt)
 
-    plant = RoasterPlant(cfg, charge_bt)
-    state = SimState(bt=charge_bt, heat=prior.heat[0], fan=prior.fan[0])
+    full_duration = float(duration_s or prior.duration_s)
+    sigma0 = 0.0
+    if start_at_tp:
+        sigma0, bt0 = _turning_point(prior)
+        # Optional override: treat charge_bt as an explicit TP temperature
+        if charge_bt is not None and abs(charge_bt - prior.charge_bt) > 5:
+            # user passed a real starting bean temp, not the old charge default
+            bt0 = float(charge_bt)
+    else:
+        bt0 = float(charge_bt or prior.charge_bt)
+
+    # Time axis is "seconds since sim start"; map to profile sigma in [sigma0, 1]
+    duration_s = full_duration * (1.0 - sigma0)
+    plant = RoasterPlant(cfg, bt0)
+    p0 = prior.at(sigma0)
+    state = SimState(bt=bt0, heat=p0["heat"], fan=p0["fan"],
+                     theta=p0["heat"] - cfg.k_fan * p0["fan"], phi=p0["fan"])
+    # Seed a sensible initial RoR from the prior path so PID isn't blind at t0
+    state.ror = prior.ror_target(min(1.0, sigma0 + 0.02))
     ctrl = CONTROLLERS[controller]
 
     n = int(duration_s / dt_s) + 1
@@ -289,7 +322,9 @@ def simulate(
     ror_tgt = np.zeros(n)
 
     for i in range(n):
-        sigma = min(1.0, plant.t / duration_s)
+        # progress along the *full* roast profile (so priors stay aligned)
+        frac = min(1.0, plant.t / max(duration_s, 1e-6))
+        sigma = sigma0 + frac * (1.0 - sigma0)
         p = prior.at(sigma)
         bt_tgt[i] = p["bt"]
         ror_tgt[i] = prior.ror_target(sigma)
@@ -303,14 +338,12 @@ def simulate(
         elif controller == "open_loop":
             H, F = ctrl_open_loop(state, prior, cfg, sigma)
             F = float(np.clip(F + bump, 0, 100))
-            # naive: heat unchanged when bumping fan
         elif controller == "pid_heat":
             H, F = ctrl_pid_heat(state, prior, cfg, sigma)
             F = float(np.clip(F + bump, 0, 100))
         else:
             H, F = ctrl(state, prior, cfg, sigma)
 
-        # classic comparison helper: open_loop_ff applies k*dF
         state.heat, state.fan = H, F
         plant_bt, plant_ror = plant.step(H, F)
         state.bt, state.ror = plant_bt, plant_ror
@@ -324,13 +357,16 @@ def simulate(
         theta[i] = H - cfg.k_fan * F
         phi[i] = F
 
-    # metrics mid-roast
-    mask = (t >= 0.15 * duration_s) & (t <= 0.95 * duration_s)
+    # metrics after dry-ish portion of the *sim* window
+    mask = (t >= 0.10 * duration_s) & (t <= 0.98 * duration_s)
     metrics = {
         "rmse_bt": float(np.sqrt(np.mean((bt[mask] - bt_tgt[mask]) ** 2))),
         "rmse_ror": float(np.sqrt(np.mean((ror[mask] - ror_tgt[mask]) ** 2))),
         "drop_bt": float(bt[-1]),
         "target_drop_bt": float(bt_tgt[-1]),
+        "start_bt": float(bt[0]),
+        "target_start_bt": float(bt_tgt[0]),
+        "sigma0_tp": float(sigma0),
         "mean_abs_dH": float(np.mean(np.abs(np.diff(heat)))),
         "mean_abs_dF": float(np.mean(np.abs(np.diff(fan)))),
     }
@@ -338,14 +374,20 @@ def simulate(
                      bt_tgt=bt_tgt, ror_tgt=ror_tgt, metrics=metrics)
 
 
-def compare_fan_bump(bump_at_s: float = 300.0, delta: float = 5.0) -> Dict[str, dict]:
-    """Show RoR disturbance from a mid-roast fan bump under each controller."""
+def compare_fan_bump(bump_at_s: float = 240.0, delta: float = 5.0) -> Dict[str, dict]:
+    """Show RoR disturbance from a mid-roast fan bump under each controller.
+
+    bump_at_s is seconds after turning point (sim t=0).
+    """
     out = {}
     for name in ("open_loop", "pid_heat", "airpath"):
         base = simulate(controller=name)
         bumped = simulate(controller=name, fan_bump_at_s=bump_at_s, fan_bump_delta=delta)
         # window during bump + lag
         m = (base.t >= bump_at_s) & (base.t <= bump_at_s + 60)
+        if not np.any(m):
+            out[name] = {"error": "bump window empty", "bump_at_s": bump_at_s}
+            continue
         d_ror = bumped.ror[m] - base.ror[m]
         out[name] = {
             "mean_delta_ror": float(np.mean(d_ror)),
