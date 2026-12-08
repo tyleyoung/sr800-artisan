@@ -15,7 +15,7 @@ import csv
 import json
 from pathlib import Path
 
-from plant import CONTROLLERS, compare_fan_bump, simulate
+from plant import BT_WEIRD, CONTROLLERS, compare_fan_bump, compare_weird_bt, simulate
 
 
 def main() -> None:
@@ -28,6 +28,13 @@ def main() -> None:
     ap.add_argument("--fan-bump", type=float, default=5.0)
     ap.add_argument("--fan-bump-hold", type=float, default=30.0)
     ap.add_argument("--compare-bump", action="store_true", help="compare fan-bump RoR disturbance")
+    ap.add_argument(
+        "--weird",
+        choices=sorted(BT_WEIRD),
+        default="none",
+        help="weird BT disturbance scenario",
+    )
+    ap.add_argument("--compare-weird", action="store_true", help="open_loop vs track under weird BT")
     ap.add_argument("--csv", type=Path, default=None)
     ap.add_argument("--json-out", type=Path, default=None)
     args = ap.parse_args()
@@ -35,6 +42,10 @@ def main() -> None:
     if args.compare_bump:
         report = compare_fan_bump(bump_at_s=args.fan_bump_at or 300.0, delta=args.fan_bump)
         print(json.dumps(report, indent=2))
+        return
+
+    if args.compare_weird:
+        print(json.dumps(compare_weird_bt(), indent=2))
         return
 
     result = simulate(
@@ -45,6 +56,7 @@ def main() -> None:
         fan_bump_at_s=args.fan_bump_at,
         fan_bump_delta=args.fan_bump,
         fan_bump_hold_s=args.fan_bump_hold,
+        weird=args.weird,
     )
     print(f"controller={args.controller}")
     for k, v in result.metrics.items():

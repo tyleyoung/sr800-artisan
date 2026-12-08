@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from plant import compare_fan_bump, simulate
+from plant import BT_WEIRD, compare_fan_bump, compare_weird_bt, simulate
 
 
 def main() -> None:
@@ -35,10 +35,27 @@ def main() -> None:
         if "mean_delta_ror" in r:
             print(f"  {name:12} ΔRoR={r['mean_delta_ror']:+.3f}  max|Δ|={r['max_abs_delta_ror']:.3f}")
 
-    print(json.dumps({"nominal": rows, "fan_bump": {
-        k: {kk: vv for kk, vv in v.items() if kk != "metrics_base" and kk != "metrics_bump"}
-        for k, v in bump.items()
-    }}, indent=2))
+    print("\nWeird BT stress tests (open_loop vs track)")
+    weird = compare_weird_bt()
+    print(f"  {'scenario':16} {'ol BT':>7} {'tr BT':>7} {'ol peak':>8} {'tr peak':>8} {'tr maxΔH':>9}")
+    for name, row in weird.items():
+        ol_r = row.get("open_loop", {})
+        tr_r = row.get("track", {})
+        print(
+            f"  {name:16} {ol_r.get('rmse_bt', 0):7.2f} {tr_r.get('rmse_bt', 0):7.2f} "
+            f"{ol_r.get('peak_abs_bt_err', 0):8.1f} {tr_r.get('peak_abs_bt_err', 0):8.1f} "
+            f"{tr_r.get('max_abs_dH', 0):9.1f}"
+        )
+
+    print(json.dumps({
+        "nominal": rows,
+        "fan_bump": {
+            k: {kk: vv for kk, vv in v.items() if kk != "metrics_base" and kk != "metrics_bump"}
+            for k, v in bump.items()
+        },
+        "weird_bt": weird,
+        "weird_labels": {k: v.get("label", k) for k, v in BT_WEIRD.items() if k != "none"},
+    }, indent=2))
 
 
 if __name__ == "__main__":

@@ -140,7 +140,67 @@ class SimResult:
     phi: np.ndarray
     bt_tgt: np.ndarray
     ror_tgt: np.ndarray
+    bt_meas: np.ndarray = field(default_factory=lambda: np.zeros(0))
     metrics: Dict[str, float] = field(default_factory=dict)
+
+
+# Named "weird BT" scenarios for stress-testing controllers.
+# kind:
+#   plant_step   — instant plant BT offset (extra beans / probe contact)
+#   plant_ror    — force plant RoR for a window (stall / runaway)
+#   meas_bias    — controller sees BT + bias; plant unchanged (probe offset)
+#   meas_hold    — freeze measured BT (stuck probe)
+#   meas_noise   — additive sine on measured BT (wiggle / intermittent contact)
+BT_WEIRD: Dict[str, dict] = {
+    "none": {},
+    "cold_dump": {
+        "label": "Cold dump (−22°F plant BT @ 90s)",
+        "kind": "plant_step",
+        "at_s": 90.0,
+        "delta_f": -22.0,
+    },
+    "hot_spike": {
+        "label": "Hot spike (+28°F plant BT @ 150s)",
+        "kind": "plant_step",
+        "at_s": 150.0,
+        "delta_f": 28.0,
+    },
+    "moisture_stall": {
+        "label": "Moisture stall (RoR≈0 for 50s @ 120s)",
+        "kind": "plant_ror",
+        "at_s": 120.0,
+        "hold_s": 50.0,
+        "ror_f_min": 0.5,
+    },
+    "runaway": {
+        "label": "Runaway (RoR +12°F/min for 40s @ 200s)",
+        "kind": "plant_ror",
+        "at_s": 200.0,
+        "hold_s": 40.0,
+        "ror_boost": 12.0,
+    },
+    "probe_glitch": {
+        "label": "Probe glitch (+35°F measured for 12s @ 180s)",
+        "kind": "meas_bias",
+        "at_s": 180.0,
+        "hold_s": 12.0,
+        "bias_f": 35.0,
+    },
+    "stuck_probe": {
+        "label": "Stuck probe (freeze measured BT 60s @ 140s)",
+        "kind": "meas_hold",
+        "at_s": 140.0,
+        "hold_s": 60.0,
+    },
+    "wiggle": {
+        "label": "Probe wiggle (±10°F sine on measured BT)",
+        "kind": "meas_noise",
+        "at_s": 60.0,
+        "hold_s": 400.0,
+        "amp_f": 10.0,
+        "period_s": 18.0,
+    },
+}
 
 
 class RoasterPlant:
@@ -325,6 +385,16 @@ def _turning_point(prior: Prior) -> Tuple[float, float]:
     return float(prior.progress[idx]), float(prior.bt[idx])
 
 
+def _resolve_weird(weird: Optional[str | dict]) -> dict:
+    if weird is None or weird == "none":
+        return {}
+    if isinstance(weird, dict):
+        return weird
+    if weird not in BT_WEIRD:
+        raise KeyError(f"unknown weird BT scenario: {weird!r}; choose from {sorted(BT_WEIRD)}")
+    return dict(BT_WEIRD[weird])
+
+
 def simulate(
     controller: str = "airpath",
     duration_s: Optional[float] = None,
@@ -335,17 +405,22 @@ def simulate(
     fan_bump_hold_s: float = 30.0,
     start_at_tp: bool = True,
     params: Optional[dict] = None,
+    weird: Optional[str | dict] = None,
 ) -> SimResult:
     """Simulate a roast.
 
     By default starts at the turning point (post-charge), not at charge BT.
     Pass start_at_tp=False only for experiments; charge_bt is ignored when
     starting at TP (TP temperature from the prior is used).
+
+    weird: named BT_WEIRD scenario or a custom disturbance dict — stress-tests
+    how the controller reacts when bean temp does something ugly.
     """
     params = params or load_params()
     prior = Prior.from_params(params)
     cfg = PlantConfig.from_params(params)
     cfg.dt_s = dt_s
+    dist = _resolve_weird(weird)
 
     full_duration = float(duration_s or prior.duration_s)
     sigma0 = 0.0
@@ -378,6 +453,10 @@ def simulate(
     phi = np.zeros(n)
     bt_tgt = np.zeros(n)
     ror_tgt = np.zeros(n)
+    bt_meas = np.zeros(n)
+
+    step_fired = False
+    held_meas: Optional[float] = None
 
     for i in range(n):
         # progress along the *full* roast profile (so priors stay aligned)
@@ -386,6 +465,28 @@ def simulate(
         p = prior.at(sigma)
         bt_tgt[i] = p["bt"]
         ror_tgt[i] = prior.ror_target(sigma)
+
+        # Measured BT the controller sees (may diverge from plant under meas_* weird)
+        kind = dist.get("kind")
+        at_s = float(dist.get("at_s", 0.0))
+        hold_s = float(dist.get("hold_s", 0.0))
+        in_window = at_s <= plant.t < at_s + hold_s if hold_s > 0 else False
+        meas = plant.bt
+        if kind == "meas_bias" and in_window:
+            meas = plant.bt + float(dist.get("bias_f", 0.0))
+        elif kind == "meas_hold":
+            if in_window:
+                if held_meas is None:
+                    held_meas = plant.bt
+                meas = held_meas
+            else:
+                held_meas = None
+        elif kind == "meas_noise" and in_window:
+            amp = float(dist.get("amp_f", 0.0))
+            period = max(float(dist.get("period_s", 20.0)), 1e-6)
+            meas = plant.bt + amp * np.sin(2.0 * np.pi * (plant.t - at_s) / period)
+
+        state.bt = float(meas)
 
         bump = 0.0
         if fan_bump_at_s is not None and fan_bump_at_s <= plant.t < fan_bump_at_s + fan_bump_hold_s:
@@ -406,6 +507,25 @@ def simulate(
 
         state.heat, state.fan = H, F
         plant_bt, plant_ror = plant.step(H, F)
+
+        # Plant-side weirdness after the physics step
+        if kind == "plant_step" and not step_fired and plant.t >= at_s:
+            plant.bt = float(np.clip(plant.bt + float(dist.get("delta_f", 0.0)), 80.0, 520.0))
+            plant_bt = plant.bt
+            step_fired = True
+        elif kind == "plant_ror" and at_s <= (plant.t - cfg.dt_s) < at_s + hold_s:
+            if "ror_f_min" in dist:
+                plant.ror = float(dist["ror_f_min"])
+            if "ror_boost" in dist:
+                plant.ror = plant_ror + float(dist["ror_boost"])
+            # re-integrate BT with forced RoR for this step
+            plant.bt = float(np.clip(
+                plant.bt - plant_ror * (cfg.dt_s / 60.0) + plant.ror * (cfg.dt_s / 60.0),
+                80.0, 520.0,
+            ))
+            plant_bt = plant.bt
+            plant_ror = plant.ror
+
         state.bt, state.ror = plant_bt, plant_ror
         state.t_s = plant.t
 
@@ -416,8 +536,9 @@ def simulate(
         fan[i] = F
         theta[i] = H - cfg.k_fan * F
         phi[i] = F
+        bt_meas[i] = meas if kind in ("meas_bias", "meas_hold", "meas_noise") else plant_bt
 
-    # metrics after dry-ish portion of the *sim* window
+    # metrics after dry-ish portion of the *sim* window — true plant BT vs target
     mask = (t >= 0.10 * duration_s) & (t <= 0.98 * duration_s)
     metrics = {
         "rmse_bt": float(np.sqrt(np.mean((bt[mask] - bt_tgt[mask]) ** 2))),
@@ -429,9 +550,47 @@ def simulate(
         "sigma0_tp": float(sigma0),
         "mean_abs_dH": float(np.mean(np.abs(np.diff(heat)))),
         "mean_abs_dF": float(np.mean(np.abs(np.diff(fan)))),
+        "weird": str(weird if isinstance(weird, str) else dist.get("label", "custom")),
+        "max_abs_dH": float(np.max(np.abs(np.diff(heat)))) if len(heat) > 1 else 0.0,
+        "max_abs_dF": float(np.max(np.abs(np.diff(fan)))) if len(fan) > 1 else 0.0,
     }
     return SimResult(t=t, bt=bt, ror=ror, heat=heat, fan=fan, theta=theta, phi=phi,
-                     bt_tgt=bt_tgt, ror_tgt=ror_tgt, metrics=metrics)
+                     bt_tgt=bt_tgt, ror_tgt=ror_tgt, bt_meas=bt_meas, metrics=metrics)
+
+
+def compare_weird_bt(controllers: Optional[List[str]] = None) -> Dict[str, dict]:
+    """Run every BT_WEIRD scenario under open_loop and track; report recovery."""
+    controllers = controllers or ["open_loop", "track"]
+    out: Dict[str, dict] = {}
+    for name, spec in BT_WEIRD.items():
+        if name == "none":
+            continue
+        row: Dict[str, dict] = {"label": spec.get("label", name)}
+        for ctrl in controllers:
+            base = simulate(controller=ctrl, weird="none")
+            hit = simulate(controller=ctrl, weird=name)
+            # recovery window: disturbance start to +90s (peak error)
+            at = float(spec.get("at_s", 0.0))
+            hold = float(spec.get("hold_s", 0.0))
+            win0 = at
+            win1 = at + max(hold, 30.0) + 90.0
+            m = (hit.t >= win0) & (hit.t <= win1)
+            if not np.any(m):
+                row[ctrl] = {"error": "empty window"}
+                continue
+            # actuator thrash: a few seconds before event through hold+30s
+            hm = (hit.t >= max(0.0, at - 5.0)) & (hit.t <= at + max(hold, 5.0) + 30.0)
+            row[ctrl] = {
+                "rmse_bt": round(hit.metrics["rmse_bt"], 2),
+                "rmse_ror": round(hit.metrics["rmse_ror"], 2),
+                "rmse_bt_delta_vs_clean": round(hit.metrics["rmse_bt"] - base.metrics["rmse_bt"], 2),
+                "drop_bt": round(hit.metrics["drop_bt"], 1),
+                "peak_abs_bt_err": round(float(np.max(np.abs(hit.bt[m] - hit.bt_tgt[m]))), 1),
+                "mean_abs_dH": round(float(np.mean(np.abs(np.diff(hit.heat[hm])))), 2) if np.sum(hm) > 1 else 0.0,
+                "max_abs_dH": round(float(np.max(np.abs(np.diff(hit.heat[hm])))), 1) if np.sum(hm) > 1 else 0.0,
+            }
+        out[name] = row
+    return out
 
 
 def compare_fan_bump(bump_at_s: float = 240.0, delta: float = 5.0) -> Dict[str, dict]:

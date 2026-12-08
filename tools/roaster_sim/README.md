@@ -25,6 +25,20 @@ Discrete-time plant fitted from Artisan logs #8–#30:
 
 Also wins with ±15°F TP offset and ±20% plant gain mismatch.
 
+## Weird BT stress tests
+
+`--weird` injects ugly BT events; `--compare-weird` scores open_loop vs track.
+
+| Scenario | What happens |
+|----------|----------------|
+| `cold_dump` | Plant BT −22°F @ 90s |
+| `hot_spike` | Plant BT +28°F @ 150s |
+| `moisture_stall` | Force RoR≈0.5 for 50s |
+| `runaway` | RoR +12°F/min for 40s |
+| `probe_glitch` | Measured BT +35°F for 12s (plant fine) |
+| `stuck_probe` | Freeze measured BT for 60s |
+| `wiggle` | ±10°F sine on measured BT |
+
 ## Run
 
 ```bash
@@ -32,5 +46,7 @@ cd tools/roaster_sim
 python3 run_sim.py --controller track
 python3 run_sim.py --controller open_loop --fan-bump-at 240 --fan-bump 5
 python3 run_sim.py --compare-bump
+python3 run_sim.py --weird cold_dump --controller track
+python3 run_sim.py --compare-weird
 python3 prove.py
 ```
