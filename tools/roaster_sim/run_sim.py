@@ -20,7 +20,7 @@ from plant import CONTROLLERS, compare_fan_bump, simulate
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="SR800 roast plant simulator")
-    ap.add_argument("--controller", choices=sorted(CONTROLLERS), default="airpath")
+    ap.add_argument("--controller", choices=sorted(CONTROLLERS), default="track")
     ap.add_argument("--duration", type=float, default=None, help="seconds (default: median roast)")
     ap.add_argument("--charge-bt", type=float, default=None)
     ap.add_argument("--dt", type=float, default=1.0)

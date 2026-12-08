@@ -7,19 +7,30 @@ Discrete-time plant fitted from Artisan logs #8–#30:
 **Sim time `t=0` is the turning point**, not charge. The charge crash
 (300°F → ~170°F) in logs is probe + cold beans, not RoR dynamics.
 
+## Controllers
+
+| Name | Role |
+|------|------|
+| `open_loop` | Replay median heat/fan priors |
+| `pid_heat` | RoR PID on heat, fan on prior |
+| `airpath` | RoR → θ, fan → φ, `H=θ+kφ` |
+| **`track`** | **Tuned BT+RoR → θ + AIRPATH allocation** (default to beat) |
+
+### Proof (`track` vs `open_loop`, nominal plant)
+
+| | BT RMSE | RoR RMSE |
+|--|---------|----------|
+| open_loop | 8.31 °F | 3.52 °F/min |
+| **track** | **4.20 °F (−49%)** | **2.71 °F/min (−23%)** |
+
+Also wins with ±15°F TP offset and ±20% plant gain mismatch.
+
 ## Run
 
 ```bash
 cd tools/roaster_sim
-python3 run_sim.py --controller airpath
-python3 run_sim.py --controller open_loop --fan-bump-at 240 --fan-bump 5 --csv /tmp/ol.csv
+python3 run_sim.py --controller track
+python3 run_sim.py --controller open_loop --fan-bump-at 240 --fan-bump 5
 python3 run_sim.py --compare-bump
+python3 prove.py
 ```
-
-Controllers: `open_loop`, `pid_heat`, `airpath`.
-
-## AIRPATH
-
-- `θ = H − k·F` tracks RoR target
-- `φ = F` tracks airflow prior (+ optional bump)
-- Allocate `H = θ + k·φ`

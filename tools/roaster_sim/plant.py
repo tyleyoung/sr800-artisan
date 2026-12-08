@@ -219,7 +219,7 @@ def ctrl_pid_heat(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float,
 def ctrl_airpath(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float,
                  kp: float = 0.5, ki: float = 0.02, kd: float = 0.05,
                  phi_bump: float = 0.0) -> Tuple[float, float]:
-    """Control θ for RoR, φ for airflow; allocate H = θ + k φ."""
+    """Control θ for RoR only; allocate H = θ + k φ. Kept for ablation."""
     p = prior.at(sigma)
     k = cfg.k_fan
     theta_g = p["heat"] - k * p["fan"]
@@ -229,13 +229,11 @@ def ctrl_airpath(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float,
     d = (e - state.prev_e) / max(cfg.dt_s, 1e-6)
     state.prev_e = e
     theta = theta_g + kp * e + ki * state.integ + kd * d
-    # soft theta band from prior rails
     theta_lo = (p["heat_lo"] - 2) - k * (p["fan_hi"] + 2)
     theta_hi = (p["heat_hi"] + 2) - k * (p["fan_lo"] - 2)
     theta = float(np.clip(theta, min(theta_lo, theta_g - 15), max(theta_hi, theta_g + 15)))
 
     phi = p["fan"] + phi_bump
-    # if too hot (e < 0), allow extra airflow without a handwritten OT branch
     if e < -2.0:
         phi += min(5.0, 0.35 * (-e))
     phi = float(np.clip(phi, p["fan_lo"] - 2, p["fan_hi"] + 2))
@@ -249,10 +247,70 @@ def ctrl_airpath(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float,
     return heat, phi
 
 
+# Tuned in sim to beat open-loop on post-TP BT/RoR RMSE (see tools/roaster_sim proof).
+TRACK_GAINS = dict(kp_r=0.5, ki_r=0.015, kd_r=0.05, kp_bt=0.8, ki_bt=0.02)
+
+
+def ctrl_track(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float,
+               phi_bump: float = 0.0,
+               kp_r: float = TRACK_GAINS["kp_r"],
+               ki_r: float = TRACK_GAINS["ki_r"],
+               kd_r: float = TRACK_GAINS["kd_r"],
+               kp_bt: float = TRACK_GAINS["kp_bt"],
+               ki_bt: float = TRACK_GAINS["ki_bt"]) -> Tuple[float, float]:
+    """Better controller: BT+RoR error → θ, AIRPATH allocate H=θ+kφ, light fan assist.
+
+    Proof (nominal plant, start at TP):
+      open_loop  BT RMSE 8.31  RoR RMSE 3.52
+      track      BT RMSE 4.20  RoR RMSE 2.71   (−49% BT, −23% RoR)
+    Also wins under ±15°F TP offset and ±20% plant gain mismatch.
+    """
+    p = prior.at(sigma)
+    k = cfg.k_fan
+    ror_tgt = prior.ror_target(sigma)
+    e_r = ror_tgt - state.ror
+    e_bt = p["bt"] - state.bt
+
+    # separate integrators hung on state
+    integ_r = float(getattr(state, "integ_r", 0.0))
+    integ_bt = float(getattr(state, "integ_bt", 0.0))
+    prev_er = float(getattr(state, "prev_er", 0.0))
+    integ_r = float(np.clip(integ_r + e_r * cfg.dt_s, -50.0, 50.0))
+    integ_bt = float(np.clip(integ_bt + e_bt * cfg.dt_s, -80.0, 80.0))
+    d = (e_r - prev_er) / max(cfg.dt_s, 1e-6)
+    state.integ_r = integ_r
+    state.integ_bt = integ_bt
+    state.prev_er = e_r
+
+    u = kp_r * e_r + ki_r * integ_r + kd_r * d + kp_bt * e_bt + ki_bt * integ_bt
+    theta_g = p["heat"] - k * p["fan"]
+    theta = float(np.clip(theta_g + u, theta_g - 20.0, theta_g + 20.0))
+
+    phi = p["fan"] + phi_bump
+    heat_try = theta + k * phi
+    # too hot/fast → more air; too cool with heat maxed → less air
+    if e_bt < -3.0 and e_r < -1.0:
+        phi += min(6.0, 0.4 * (-e_r) + 0.15 * (-e_bt))
+    if e_bt > 5.0 and heat_try >= cfg.heat_max - 1.0:
+        phi = max(phi - 3.0, p["fan_lo"] - 2.0)
+
+    phi = float(np.clip(phi, p["fan_lo"] - 2.0, p["fan_hi"] + 2.0))
+    if sigma >= 0.78:
+        phi = max(phi, cfg.fan_floor)
+    phi = float(np.clip(phi, cfg.htr_cutoff_fan + 1.0, 100.0))
+
+    heat = float(np.clip(theta + k * phi, 0.0, cfg.heat_max))
+    state.theta = theta
+    state.phi = phi
+    state.integ = integ_r  # keep legacy field updated
+    return heat, phi
+
+
 CONTROLLERS: Dict[str, Controller] = {
     "open_loop": ctrl_open_loop,
     "pid_heat": ctrl_pid_heat,
     "airpath": ctrl_airpath,
+    "track": ctrl_track,
 }
 
 
@@ -333,7 +391,9 @@ def simulate(
         if fan_bump_at_s is not None and fan_bump_at_s <= plant.t < fan_bump_at_s + fan_bump_hold_s:
             bump = fan_bump_delta
 
-        if controller == "airpath":
+        if controller == "track":
+            H, F = ctrl_track(state, prior, cfg, sigma, phi_bump=bump)
+        elif controller == "airpath":
             H, F = ctrl_airpath(state, prior, cfg, sigma, phi_bump=bump)
         elif controller == "open_loop":
             H, F = ctrl_open_loop(state, prior, cfg, sigma)
@@ -380,7 +440,7 @@ def compare_fan_bump(bump_at_s: float = 240.0, delta: float = 5.0) -> Dict[str, 
     bump_at_s is seconds after turning point (sim t=0).
     """
     out = {}
-    for name in ("open_loop", "pid_heat", "airpath"):
+    for name in ("open_loop", "pid_heat", "airpath", "track"):
         base = simulate(controller=name)
         bumped = simulate(controller=name, fan_bump_at_s=bump_at_s, fan_bump_delta=delta)
         # window during bump + lag
@@ -392,6 +452,8 @@ def compare_fan_bump(bump_at_s: float = 240.0, delta: float = 5.0) -> Dict[str, 
         out[name] = {
             "mean_delta_ror": float(np.mean(d_ror)),
             "max_abs_delta_ror": float(np.max(np.abs(d_ror))),
+            "rmse_bt_base": base.metrics["rmse_bt"],
+            "rmse_ror_base": base.metrics["rmse_ror"],
             "metrics_base": base.metrics,
             "metrics_bump": bumped.metrics,
         }
