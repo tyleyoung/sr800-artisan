@@ -1,0 +1,356 @@
+"""SR800 roast plant model + AIRPATH / baseline controllers.
+
+Plant (fitted from Notion Artisan logs #8–#30):
+  RoR ≈ gh * H(t - τh) + gf * F(t - τf) + c + gbt * BT
+  with τh≈10s, τf≈30s, k_fan = -gf/gh ≈ 0.61
+
+AIRPATH coordinates:
+  θ = H - k * F   (thermal / RoR)
+  φ = F           (fountain / airflow)
+  H = θ + k * φ
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[3]  # may vary; params loaded relatively
+PARAMS_CANDIDATES = [
+    Path(__file__).resolve().parent / "sim_params.json",
+    Path("/agent/roasts/work/sim_params.json"),
+]
+
+
+def load_params(path: Optional[Path] = None) -> dict:
+    if path is not None:
+        return json.loads(path.read_text())
+    for p in PARAMS_CANDIDATES:
+        if p.exists():
+            return json.loads(p.read_text())
+    raise FileNotFoundError("sim_params.json not found")
+
+
+@dataclass
+class PlantConfig:
+    gh: float
+    gf: float
+    c: float
+    gbt: float
+    k_fan: float
+    tau_h_s: float = 10.0
+    tau_f_s: float = 30.0
+    dt_s: float = 1.0
+    fan_floor: float = 50.0
+    heat_max: float = 80.0
+    htr_cutoff_fan: float = 20.0
+
+    @classmethod
+    def from_params(cls, params: dict) -> "PlantConfig":
+        p = params["plant"]
+        return cls(
+            gh=float(p["gh"]),
+            gf=float(p["gf"]),
+            c=float(p["c"]),
+            gbt=float(p["gbt"]),
+            k_fan=float(p["k_fan"]),
+            tau_h_s=float(p["tau_h_s"]),
+            tau_f_s=float(p["tau_f_s"]),
+        )
+
+
+@dataclass
+class Prior:
+    progress: np.ndarray
+    heat: np.ndarray
+    fan: np.ndarray
+    bt: np.ndarray
+    heat_p10: np.ndarray
+    heat_p90: np.ndarray
+    fan_p10: np.ndarray
+    fan_p90: np.ndarray
+    duration_s: float
+    charge_bt: float
+
+    @classmethod
+    def from_params(cls, params: dict) -> "Prior":
+        pr = params["prior"]
+        return cls(
+            progress=np.asarray(params["progress"], float),
+            heat=np.asarray(pr["heat"], float),
+            fan=np.asarray(pr["fan"], float),
+            bt=np.asarray(pr["bt"], float),
+            heat_p10=np.asarray(pr["heat_p10"], float),
+            heat_p90=np.asarray(pr["heat_p90"], float),
+            fan_p10=np.asarray(pr["fan_p10"], float),
+            fan_p90=np.asarray(pr["fan_p90"], float),
+            duration_s=float(params["duration_s"]),
+            charge_bt=float(params["charge_bt"]),
+        )
+
+    def at(self, sigma: float) -> Dict[str, float]:
+        sigma = float(np.clip(sigma, 0.0, 1.0))
+        return {
+            "heat": float(np.interp(sigma, self.progress, self.heat)),
+            "fan": float(np.interp(sigma, self.progress, self.fan)),
+            "bt": float(np.interp(sigma, self.progress, self.bt)),
+            "heat_lo": float(np.interp(sigma, self.progress, self.heat_p10)),
+            "heat_hi": float(np.interp(sigma, self.progress, self.heat_p90)),
+            "fan_lo": float(np.interp(sigma, self.progress, self.fan_p10)),
+            "fan_hi": float(np.interp(sigma, self.progress, self.fan_p90)),
+        }
+
+    def ror_target(self, sigma: float, half_window: float = 0.03) -> float:
+        """Local RoR of prior BT path, °F/min."""
+        s0 = max(0.0, sigma - half_window)
+        s1 = min(1.0, sigma + half_window)
+        if s1 <= s0:
+            return 0.0
+        bt0 = float(np.interp(s0, self.progress, self.bt))
+        bt1 = float(np.interp(s1, self.progress, self.bt))
+        dt_min = (s1 - s0) * self.duration_s / 60.0
+        return (bt1 - bt0) / max(dt_min, 1e-6)
+
+
+@dataclass
+class SimState:
+    t_s: float = 0.0
+    bt: float = 300.0
+    heat: float = 70.0
+    fan: float = 60.0
+    ror: float = 0.0
+    theta: float = 0.0
+    phi: float = 60.0
+    integ: float = 0.0
+    prev_e: float = 0.0
+
+
+@dataclass
+class SimResult:
+    t: np.ndarray
+    bt: np.ndarray
+    ror: np.ndarray
+    heat: np.ndarray
+    fan: np.ndarray
+    theta: np.ndarray
+    phi: np.ndarray
+    bt_tgt: np.ndarray
+    ror_tgt: np.ndarray
+    metrics: Dict[str, float] = field(default_factory=dict)
+
+
+class RoasterPlant:
+    """Discrete-time plant with lagged heater/fan effects."""
+
+    def __init__(self, cfg: PlantConfig, charge_bt: float):
+        self.cfg = cfg
+        self.bt = charge_bt
+        self.t = 0.0
+        self._heat_hist: List[Tuple[float, float]] = []  # (t, H)
+        self._fan_hist: List[Tuple[float, float]] = []
+        self.ror = 0.0
+
+    def _lagged(self, hist: List[Tuple[float, float]], lag_s: float, default: float) -> float:
+        target = self.t - lag_s
+        val = default
+        for ts, v in hist:
+            if ts <= target:
+                val = v
+            else:
+                break
+        return val
+
+    def step(self, heat: float, fan: float) -> Tuple[float, float]:
+        cfg = self.cfg
+        heat = float(np.clip(heat, 0.0, 100.0))
+        fan = float(np.clip(fan, 0.0, 100.0))
+        if fan < cfg.htr_cutoff_fan:
+            heat = 0.0
+        self._heat_hist.append((self.t, heat))
+        self._fan_hist.append((self.t, fan))
+        # keep ~2 min history
+        cutoff = self.t - 120
+        self._heat_hist = [(ts, v) for ts, v in self._heat_hist if ts >= cutoff]
+        self._fan_hist = [(ts, v) for ts, v in self._fan_hist if ts >= cutoff]
+
+        H = self._lagged(self._heat_hist, cfg.tau_h_s, heat)
+        F = self._lagged(self._fan_hist, cfg.tau_f_s, fan)
+        self.ror = cfg.gh * H + cfg.gf * F + cfg.c + cfg.gbt * self.bt
+        self.bt = float(np.clip(self.bt + self.ror * (cfg.dt_s / 60.0), 80.0, 520.0))
+        self.t += cfg.dt_s
+        return self.bt, self.ror
+
+
+Controller = Callable[[SimState, Prior, PlantConfig, float], Tuple[float, float]]
+
+
+def ctrl_open_loop(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float) -> Tuple[float, float]:
+    p = prior.at(sigma)
+    fan = p["fan"]
+    if sigma >= 0.78:
+        fan = max(fan, cfg.fan_floor)
+    heat = float(np.clip(p["heat"], 0.0, cfg.heat_max))
+    return heat, fan
+
+
+def ctrl_pid_heat(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float,
+                  kp: float = 0.5, ki: float = 0.02, kd: float = 0.05) -> Tuple[float, float]:
+    p = prior.at(sigma)
+    ror_tgt = prior.ror_target(sigma)
+    e = ror_tgt - state.ror
+    state.integ = float(np.clip(state.integ + e * cfg.dt_s, -40.0, 40.0))
+    d = (e - state.prev_e) / max(cfg.dt_s, 1e-6)
+    state.prev_e = e
+    heat = p["heat"] + kp * e + ki * state.integ + kd * d
+    fan = p["fan"]
+    if sigma >= 0.78:
+        fan = max(fan, cfg.fan_floor)
+    heat = float(np.clip(heat, p["heat_lo"] - 2, min(cfg.heat_max, p["heat_hi"] + 2)))
+    fan = float(np.clip(fan, p["fan_lo"] - 2, p["fan_hi"] + 2))
+    if sigma >= 0.78:
+        fan = max(fan, cfg.fan_floor)
+    return heat, fan
+
+
+def ctrl_airpath(state: SimState, prior: Prior, cfg: PlantConfig, sigma: float,
+                 kp: float = 0.5, ki: float = 0.02, kd: float = 0.05,
+                 phi_bump: float = 0.0) -> Tuple[float, float]:
+    """Control θ for RoR, φ for airflow; allocate H = θ + k φ."""
+    p = prior.at(sigma)
+    k = cfg.k_fan
+    theta_g = p["heat"] - k * p["fan"]
+    ror_tgt = prior.ror_target(sigma)
+    e = ror_tgt - state.ror
+    state.integ = float(np.clip(state.integ + e * cfg.dt_s, -40.0, 40.0))
+    d = (e - state.prev_e) / max(cfg.dt_s, 1e-6)
+    state.prev_e = e
+    theta = theta_g + kp * e + ki * state.integ + kd * d
+    # soft theta band from prior rails
+    theta_lo = (p["heat_lo"] - 2) - k * (p["fan_hi"] + 2)
+    theta_hi = (p["heat_hi"] + 2) - k * (p["fan_lo"] - 2)
+    theta = float(np.clip(theta, min(theta_lo, theta_g - 15), max(theta_hi, theta_g + 15)))
+
+    phi = p["fan"] + phi_bump
+    # if too hot (e < 0), allow extra airflow without a handwritten OT branch
+    if e < -2.0:
+        phi += min(5.0, 0.35 * (-e))
+    phi = float(np.clip(phi, p["fan_lo"] - 2, p["fan_hi"] + 2))
+    if sigma >= 0.78:
+        phi = max(phi, cfg.fan_floor)
+    phi = float(np.clip(phi, cfg.htr_cutoff_fan + 1, 100.0))
+
+    heat = float(np.clip(theta + k * phi, 0.0, cfg.heat_max))
+    state.theta = theta
+    state.phi = phi
+    return heat, phi
+
+
+CONTROLLERS: Dict[str, Controller] = {
+    "open_loop": ctrl_open_loop,
+    "pid_heat": ctrl_pid_heat,
+    "airpath": ctrl_airpath,
+}
+
+
+def simulate(
+    controller: str = "airpath",
+    duration_s: Optional[float] = None,
+    charge_bt: Optional[float] = None,
+    dt_s: float = 1.0,
+    fan_bump_at_s: Optional[float] = None,
+    fan_bump_delta: float = 5.0,
+    fan_bump_hold_s: float = 30.0,
+    params: Optional[dict] = None,
+) -> SimResult:
+    params = params or load_params()
+    prior = Prior.from_params(params)
+    cfg = PlantConfig.from_params(params)
+    cfg.dt_s = dt_s
+    duration_s = float(duration_s or prior.duration_s)
+    charge_bt = float(charge_bt or prior.charge_bt)
+
+    plant = RoasterPlant(cfg, charge_bt)
+    state = SimState(bt=charge_bt, heat=prior.heat[0], fan=prior.fan[0])
+    ctrl = CONTROLLERS[controller]
+
+    n = int(duration_s / dt_s) + 1
+    t = np.zeros(n)
+    bt = np.zeros(n)
+    ror = np.zeros(n)
+    heat = np.zeros(n)
+    fan = np.zeros(n)
+    theta = np.zeros(n)
+    phi = np.zeros(n)
+    bt_tgt = np.zeros(n)
+    ror_tgt = np.zeros(n)
+
+    for i in range(n):
+        sigma = min(1.0, plant.t / duration_s)
+        p = prior.at(sigma)
+        bt_tgt[i] = p["bt"]
+        ror_tgt[i] = prior.ror_target(sigma)
+
+        bump = 0.0
+        if fan_bump_at_s is not None and fan_bump_at_s <= plant.t < fan_bump_at_s + fan_bump_hold_s:
+            bump = fan_bump_delta
+
+        if controller == "airpath":
+            H, F = ctrl_airpath(state, prior, cfg, sigma, phi_bump=bump)
+        elif controller == "open_loop":
+            H, F = ctrl_open_loop(state, prior, cfg, sigma)
+            F = float(np.clip(F + bump, 0, 100))
+            # naive: heat unchanged when bumping fan
+        elif controller == "pid_heat":
+            H, F = ctrl_pid_heat(state, prior, cfg, sigma)
+            F = float(np.clip(F + bump, 0, 100))
+        else:
+            H, F = ctrl(state, prior, cfg, sigma)
+
+        # classic comparison helper: open_loop_ff applies k*dF
+        state.heat, state.fan = H, F
+        plant_bt, plant_ror = plant.step(H, F)
+        state.bt, state.ror = plant_bt, plant_ror
+        state.t_s = plant.t
+
+        t[i] = plant.t - cfg.dt_s
+        bt[i] = plant_bt
+        ror[i] = plant_ror
+        heat[i] = H
+        fan[i] = F
+        theta[i] = H - cfg.k_fan * F
+        phi[i] = F
+
+    # metrics mid-roast
+    mask = (t >= 0.15 * duration_s) & (t <= 0.95 * duration_s)
+    metrics = {
+        "rmse_bt": float(np.sqrt(np.mean((bt[mask] - bt_tgt[mask]) ** 2))),
+        "rmse_ror": float(np.sqrt(np.mean((ror[mask] - ror_tgt[mask]) ** 2))),
+        "drop_bt": float(bt[-1]),
+        "target_drop_bt": float(bt_tgt[-1]),
+        "mean_abs_dH": float(np.mean(np.abs(np.diff(heat)))),
+        "mean_abs_dF": float(np.mean(np.abs(np.diff(fan)))),
+    }
+    return SimResult(t=t, bt=bt, ror=ror, heat=heat, fan=fan, theta=theta, phi=phi,
+                     bt_tgt=bt_tgt, ror_tgt=ror_tgt, metrics=metrics)
+
+
+def compare_fan_bump(bump_at_s: float = 300.0, delta: float = 5.0) -> Dict[str, dict]:
+    """Show RoR disturbance from a mid-roast fan bump under each controller."""
+    out = {}
+    for name in ("open_loop", "pid_heat", "airpath"):
+        base = simulate(controller=name)
+        bumped = simulate(controller=name, fan_bump_at_s=bump_at_s, fan_bump_delta=delta)
+        # window during bump + lag
+        m = (base.t >= bump_at_s) & (base.t <= bump_at_s + 60)
+        d_ror = bumped.ror[m] - base.ror[m]
+        out[name] = {
+            "mean_delta_ror": float(np.mean(d_ror)),
+            "max_abs_delta_ror": float(np.max(np.abs(d_ror))),
+            "metrics_base": base.metrics,
+            "metrics_bump": bumped.metrics,
+        }
+    return out
